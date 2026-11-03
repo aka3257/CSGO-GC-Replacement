@@ -1,6 +1,9 @@
 const net = require('node:net');
 const protobuf = require('protobufjs');
 const fs = require('fs');
+const { buffer } = require('node:stream/consumers');
+const { setHeapSnapshotNearHeapLimit } = require('node:v8');
+const { send } = require('node:process');
 
 // required files
 
@@ -61,7 +64,6 @@ function getDefaultPriceSheet() {
 function buildPriceSheetBinary(priceData) {
     const chunks = [];
     
-    // Заголовок прайсшита
     chunks.push(0x0A); // field 1: version
     chunks.push(0x02); // varint length
     chunks.push(priceData.version || 1);
@@ -78,7 +80,7 @@ function buildPriceSheetBinary(priceData) {
             continue;
         }
         
-        // Формат: 0x00 (subkey) + itemName + 0x02 (string) + price
+        // 0x00 (subkey) + itemName + 0x02 (string) + price
         chunks.push(0x00);
         chunks.push(...Buffer.from(itemName + '\0'));
         chunks.push(0x02);
@@ -148,6 +150,7 @@ const IDict = {
     9109: 'CMsgGCCStrike15_v2_MatchmakingClient2GCHello',
     9110: 'CMsgGCCStrike15_v2_MatchmakingGC2ClientHello',
     9112: 'CMsgGCCStrike15_v2_MatchmakingGC2ClientAbandon',
+    9134: 'CMsgGCCStrike15_v2_GC2ClientTextMsg',
     9189: 'CMsgGCCStrike15_v2_Party_Register',
     9190: 'CMsgGCCStrike15_v2_Party_Unregister',
     9194: 'CMsgGCCStrike15_v2_ClientGCRankUpdate',
@@ -155,6 +158,7 @@ const IDict = {
     9203: 'CMsgGCCStrike15_v2_GetEventFavorites_Response',
     9164: 'CMsgGCCStrike15_v2_ClientRequestJoinServerData',
     4009: 'CMsgConnectionStatus',
+    10036: 'CMsgGCToClientSteamDatagramTicket'
 };
 
 function getMessageNameById(id) {
@@ -166,50 +170,28 @@ for (const id in IDict) {
     ReverseIDict[IDict[id]] = Number(id);
 }
 
-// functions 
+// const's
 
-function getDefaultInventory(steamid) {
-    const now = Math.floor(Date.now() / 1000);
-    return [
-        // Стартовые скины
-        {
-            id: steamid * 1000 + 1,
-            accountId: steamid,
-            defIndex: 7,    // AK-47
-            quantity: 1,
-            level: 1,
-            quality: 0,
-            inventory: 0,
-            origin: 0,
-            inUse: true,
-            equippedState: [{ classId: 0, slotId: 1 }]
-        },
-        {
-            id: steamid * 1000 + 2,
-            accountId: steamid,
-            defIndex: 60,   // M4A1-S
-            quantity: 1,
-            level: 1,
-            quality: 0,
-            inventory: 0,
-            origin: 0,
-            inUse: true,
-            equippedState: [{ classId: 1, slotId: 0 }]
-        },
-        {
-            id: steamid * 1000 + 3,
-            accountId: steamid,
-            defIndex: 42,   // Knife
-            quantity: 1,
-            level: 1,
-            quality: 0,
-            inventory: 0,
-            origin: 0,
-            inUse: true,
-            equippedState: [{ classId: 0, slotId: 2 }, { classId: 1, slotId: 2 }]
-        }
-    ];
-}
+const ATTR = {
+    PAINT_KIT: 6,       // uint32
+    WEAR: 7,            // float
+    PATTERN_SEED: 8,    // float seed
+    STATTRAK_KILLS: 80, // uint32
+    KNIFE_ENTITY: 1,    // uint32 for knives
+    STATTRAK_TIER: 81,  // uint32 — tier StatTrak
+};
+
+const QUALITY = {
+    NORMAL: 0,
+    GENUINE: 1,
+    VINTAGE: 2,
+    STAR: 3,        // knifes, gloves
+    UNUSUAL: 4,     // skins
+    STRANGE: 9,     // StatTrak
+    SOUVENIR: 12,
+};
+
+// functions 
 
 function sendProto(socket, msgType, protoName, object, steamid = 0) {
     try {
@@ -219,10 +201,9 @@ function sendProto(socket, msgType, protoName, object, steamid = 0) {
 
         const finalMsgType = (0x80000000 | msgType) >>> 0;
         
-        // Создаём CMsgProtoBufHeader с валидным job_id_source
         const header = {
-            job_id_source: 0, // ← не JobIdInvalid!
-            job_id_target: -1, // ← JobIdInvalid
+            jobIdSource: 0xFFFFFFFFFFFFFFFFn,
+            jobIdTarget: 0xFFFFFFFFFFFFFFFFn,
             eresult: 2,
         };
         const HeaderType = root.lookupType('CMsgProtoBufHeader');
@@ -294,6 +275,11 @@ function loadPlayer(accountId) {
     return null;
 }
 
+function getSteamID64(accountId) {
+    const STEAM64_BASE = 76561197960265728n;
+        return (STEAM64_BASE + BigInt(accountId)).toString();
+}
+
 function uint32ToIp(uint32) {
     const octet1 = (uint32 >>> 24) & 0xFF;
     const octet2 = (uint32 >>> 16) & 0xFF;
@@ -302,179 +288,316 @@ function uint32ToIp(uint32) {
     return `${octet1}.${octet2}.${octet3}.${octet4}`;
 }
 
-function buildCacheSubscription_DEPRECATED(steamid, session, level = 1) {
-    // Защита от undefined
+function uint32Buffer(val) {
+    const buf = Buffer.alloc(4);
+    buf.writeUInt32LE(val, 0);
+    return buf;
+}
+
+function floatBuffer(val) {
+    const buf = Buffer.alloc(4);
+    buf.writeFloatLE(val, 0);
+    return buf;
+}
+
+function makeItem({
+    id, accountId, defIndex, quality = QUALITY.UNUSUAL,
+    inventory = 0, origin = 8, rarity = 0,
+    paintKit = null, wear = null, seed = null,
+    statTrak = null, isKnife = false,
+    equippedState = []
+}) {
+    const attributes = [];
+
+    if (paintKit !== null) {
+        attributes.push({ defIndex: ATTR.PAINT_KIT, valueBytes: uint32Buffer(paintKit) });
+    }
+    if (wear !== null) {
+        attributes.push({ defIndex: ATTR.WEAR, valueBytes: floatBuffer(wear) });
+    }
+    if (seed !== null) {
+        attributes.push({ defIndex: ATTR.PATTERN_SEED, valueBytes: floatBuffer(seed) });
+    }
+    if (statTrak !== null) {
+        attributes.push({ defIndex: ATTR.STATTRAK_KILLS, valueBytes: uint32Buffer(statTrak) });
+        attributes.push({ defIndex: ATTR.STATTRAK_TIER, valueBytes: uint32Buffer(0) });
+    }
+
+    return {
+        id: String(id),
+        accountId: accountId,
+        defIndex: defIndex,
+        quality: quality,
+        rarity: rarity,
+        inventory: inventory,
+        origin: origin,
+        flags: 0,
+        equippedState: equippedState,
+        attribute: attributes
+        // УБРАНО: quantity, level, inUse, style, originalId
+    };
+}
+
+function getDefaultInventory(steamid) {
+    return [
+        // ───── RIFLES ─────
+        // AK-47 | Redline (FT) — надет, T
+        makeItem({
+            id: steamid * 1000 + 1,
+            accountId: steamid,
+            defIndex: 7,
+            quality: QUALITY.UNUSUAL,
+            rarity: 5,
+            inventory: 1,
+            paintKit: 282,
+            wear: 0.20,
+            seed: 661,
+            equippedState: [{ newClass: 2, newSlot: 54 }]   // T primary
+        }),
+
+        // M4A1-S | Printstream (FN) — надет, CT
+        makeItem({
+            id: steamid * 1000 + 2,
+            accountId: steamid,
+            defIndex: 60,
+            quality: QUALITY.UNUSUAL,
+            rarity: 6,
+            inventory: 2,
+            paintKit: 984,
+            wear: 0.05,
+            seed: 123,
+            equippedState: [{ newClass: 1, newSlot: 55 }]   // CT primary
+        }),
+
+        // StatTrak AK-47 | Asiimov (FT) — в запасе
+        makeItem({
+            id: steamid * 1000 + 3,
+            accountId: steamid,
+            defIndex: 7,
+            quality: QUALITY.STRANGE,   // 9
+            rarity: 6,
+            inventory: 3,
+            paintKit: 279,
+            wear: 0.25,
+            seed: 777,
+            statTrak: 42
+        }),
+
+        // AWP | Dragon Lore (FN) — в запасе
+        makeItem({
+            id: steamid * 1000 + 4,
+            accountId: steamid,
+            defIndex: 9,
+            quality: QUALITY.UNUSUAL,
+            rarity: 6,
+            inventory: 4,
+            paintKit: 344,
+            wear: 0.02,
+            seed: 42
+        }),
+
+        // AWP | Asiimov (FT) — надет на обе команды
+        makeItem({
+            id: steamid * 1000 + 5,
+            accountId: steamid,
+            defIndex: 9,
+            quality: QUALITY.UNUSUAL,
+            rarity: 6,
+            inventory: 5,
+            paintKit: 279,
+            wear: 0.28,
+            seed: 555,
+            equippedState: [{ newClass: 0, newSlot: 56 }]   // any, sniper
+        }),
+
+        // ───── PISTOLS ─────
+        // Glock-18 | Fade (FN) — надет, T
+        makeItem({
+            id: steamid * 1000 + 6,
+            accountId: steamid,
+            defIndex: 4,
+            quality: QUALITY.UNUSUAL,
+            rarity: 4,
+            inventory: 6,
+            paintKit: 38,
+            wear: 0.0,
+            seed: 1000,
+            equippedState: [{ newClass: 2, newSlot: 1 }]
+        }),
+
+        // USP-S | Kill Confirmed (FN) — надет, CT
+        makeItem({
+            id: steamid * 1000 + 7,
+            accountId: steamid,
+            defIndex: 61,
+            quality: QUALITY.UNUSUAL,
+            rarity: 6,
+            inventory: 7,
+            paintKit: 504,
+            wear: 0.03,
+            seed: 88,
+            equippedState: [{ newClass: 1, newSlot: 2 }]
+        }),
+
+        // Desert Eagle | Blaze (FN) — надет на обе
+        makeItem({
+            id: steamid * 1000 + 8,
+            accountId: steamid,
+            defIndex: 1,
+            quality: QUALITY.UNUSUAL,
+            rarity: 4,
+            inventory: 8,
+            paintKit: 37,
+            wear: 0.005,
+            seed: 33,
+            equippedState: [{ newClass: 0, newSlot: 4 }]
+        }),
+
+        // ───── KNIVES ─────
+        // Talon Knife | Crimson Web (MW) — надет на обе
+        makeItem({
+            id: steamid * 1000 + 9,
+            accountId: steamid,
+            defIndex: 523,
+            quality: QUALITY.STAR,   // 3
+            rarity: 6,
+            inventory: 9,
+            paintKit: 12,
+            wear: 0.09,
+            seed: 63,
+            isKnife: true,
+            equippedState: [
+                { newClass: 1, newSlot: 0 },
+                { newClass: 2, newSlot: 0 }
+            ]
+        }),
+
+        // Karambit | Doppler (FN) — запасной
+        makeItem({
+            id: steamid * 1000 + 10,
+            accountId: steamid,
+            defIndex: 507,
+            quality: QUALITY.STAR,
+            rarity: 6,
+            inventory: 10,
+            paintKit: 415,
+            wear: 0.01,
+            seed: 420,
+            isKnife: true
+        }),
+
+        // ───── SOUVENIR ─────
+        // Souvenir AWP | Asiimov (FT)
+        makeItem({
+            id: steamid * 1000 + 11,
+            accountId: steamid,
+            defIndex: 9,
+            quality: QUALITY.SOUVENIR,   // 12
+            rarity: 6,
+            inventory: 11,
+            paintKit: 279,
+            wear: 0.30,
+            seed: 100
+        })
+    ];
+}
+
+function buildCacheSubscription(steamid, session, level = 1) {
+
     if (!session) session = { inventory: [], cmd: { friendly: 1, teaching: 2, leader: 3 } };
     if (!session.inventory) session.inventory = [];
     if (!session.cmd) session.cmd = { friendly: 1, teaching: 2, leader: 3 };
 
-    const message = {
-        version: 1575,
-        ownerSoid: { type: 1, id: steamid },
+    const SteamID64 = getSteamID64(steamid)
+
+    const cache = {
+        version: 1,
+        ownerSoid: { type: 1, id: SteamID64 },
         objects: []
     };
 
-    // 1. Инвентарь (тип 1) — пустой для теста, но с правильным object_data (массив бинарных данных)
-    const inventoryObject = {
-        typeId: 1,  // ← snake_case!
+    const invObj = {
+        typeId: 1,
         objectData: []
     };
-    message.objects.push(inventoryObject);
 
-    // 2. Данные профиля (тип 2, а не 4!)
+    const EconItemType = root.lookupType('CSOEconItem');
+    if (session.inventory.length > 0) {
+        for (const item of session.inventory) {
+            const econItem = {
+                id: String(item.id || Math.floor(Math.random() * 1000000000)),
+                accountId: steamid,
+                inventory: item.inventory || 0,
+                defIndex: item.defIndex || 0,
+                quantity: item.quantity || 1,
+                level: item.level || 1,
+                quality: item.quality ?? 4,
+                flags: item.flags || 0,
+                origin: item.origin || 8,
+                customName: item.customName || "",
+                customDesc: item.customDesc || "",
+                attribute: item.attribute || [],
+                //interiorItem: item.interiorItem || [],
+                inUse: item.inUse || false,
+                style: item.style || 0,
+                originalId: String(item.originalId || 0),
+                equippedState: item.equippedState || [],
+                rarity: item.rarity !== undefined ? item.rarity : 0
+            };
+            const buffer = EconItemType.encode(EconItemType.fromObject(econItem)).finish();
+            invObj.objectData.push(buffer);
+        }
+    }
+    cache.objects.push(invObj);
+
     const personaData = {
-        playerLevel: level,      // snake_case!
-        elevatedState: false,
+        playerLevel: level,
+        elevatedState: true,
         commendation: {
             cmdFriendly: session.cmd.friendly || 1,
             cmdTeaching: session.cmd.teaching || 1,
             cmdLeader: session.cmd.leader || 1
         }
     };
-    // Сериализуем в бинарный protobuf
     const PersonaType = root.lookupType('CSOPersonaDataPublic');
     const personaBuffer = PersonaType.encode(PersonaType.fromObject(personaData)).finish();
-
-    const personaObject = {
-        typeId: 2,  // ← исправлено!
+    cache.objects.push({
+        typeId: 2,
         objectData: [personaBuffer]
-    };
-    message.objects.push(personaObject);
+    });
 
-    // 3. Аккаунт (тип 7)
     const accountClient = {
         additionalBackpackSlots: 0,
         bonusXpTimestampRefresh: Math.floor(Date.now() / 1000),
-        bonusXpUsedflags: 16,
-        elevatedState: 2,    // Prime
-        elevatedTimestamp: 2
-    };
-    const AccountType = root.lookupType('CSOEconGameAccountClient');
-    const accountBuffer = AccountType.encode(AccountType.fromObject(accountClient)).finish();
-
-    const accountObject = {
-        type_id: 7,
-        object_data: [accountBuffer]
-    };
-    message.objects.push(accountObject);
-
-    // 4. Дефолтная экипировка (тип 43, а не 8!)
-    const defaultEquips = [
-        { account_id: steamid, item_definition: 60, class_id: 0, slot_id: 0 },
-        { account_id: steamid, item_definition: 7, class_id: 0, slot_id: 1 },
-        { account_id: steamid, item_definition: 60, class_id: 1, slot_id: 0 },
-        { account_id: steamid, item_definition: 1, class_id: 1, slot_id: 1 },
-        { account_id: steamid, item_definition: 42, class_id: 0, slot_id: 2 },
-        { account_id: steamid, item_definition: 42, class_id: 1, slot_id: 2 }
-    ];
-    const DefaultEquipType = root.lookupType('CSOEconDefaultEquippedDefinitionInstanceClient');
-    const defaultBuffers = defaultEquips.map(eq => 
-        DefaultEquipType.encode(DefaultEquipType.fromObject(eq)).finish()
-    );
-
-    const defaultEquipObject = {
-        type_id: 43,  // ← исправлено!
-        object_data: defaultBuffers
-    };
-    message.objects.push(defaultEquipObject);
-
-    return message;
-}
-
-function buildCacheSubscription(steamid, session, level = 1) {
-    // Защита от undefined
-    if (!session) session = { inventory: [], cmd: { friendly: 1, teaching: 2, leader: 3 } };
-    if (!session.inventory) session.inventory = [];
-    if (!session.cmd) session.cmd = { friendly: 1, teaching: 2, leader: 3 };
-
-    const cache = {
-        version: 1575,
-        owner_soid: { type: 1, id: steamid },
-        objects: []
-    };
-
-    // 1. Инвентарь
-    const invObj = {
-        type_id: 1,
-        object_data: []
-    };
-    if (session.inventory.length > 0) {
-        for (const item of session.inventory) {
-            // Сериализуем как CSOEconItem
-            const econItem = {
-                id: item.id || Math.floor(Math.random() * 1000000000),
-                account_id: steamid,
-                inventory: item.inventory || 0,
-                def_index: item.defIndex || 0,
-                quantity: item.quantity || 1,
-                level: item.level || 1,
-                quality: item.quality || 0,
-                flags: item.flags || 0,
-                origin: item.origin || 0,
-                custom_name: item.customName || "",
-                custom_desc: item.customDesc || "",
-                attribute: item.attribute || [],
-                in_use: item.inUse || false,
-                style: item.style || 0,
-                original_id: item.originalId || 0,
-                equipped_state: item.equippedState || [],
-                rarity: item.rarity || 0
-            };
-            const EconItemType = root.lookupType('CSOEconItem');
-            const buffer = EconItemType.encode(EconItemType.fromObject(econItem)).finish();
-            invObj.object_data.push(buffer);
-        }
-    }
-    cache.objects.push(invObj);
-
-    // 2. Данные профиля
-    const personaData = {
-        player_level: level,
-        elevated_state: true,
-        commendation: {
-            cmd_friendly: session.cmd.friendly || 1,
-            cmd_teaching: session.cmd.teaching || 1,
-            cmd_leader: session.cmd.leader || 1
-        }
-    };
-    const PersonaType = root.lookupType('CSOPersonaDataPublic');
-    const personaBuffer = PersonaType.encode(PersonaType.fromObject(personaData)).finish();
-    cache.objects.push({
-        type_id: 2,
-        object_data: [personaBuffer]
-    });
-
-    // 3. Аккаунт
-    const accountClient = {
-        additional_backpack_slots: 0,
-        bonus_xp_timestamp_refresh: Math.floor(Date.now() / 1000),
-        bonus_xp_usedflags: 16,
-        elevated_state: 5,
-        elevated_timestamp: Math.floor(Date.now() / 1000)
+        bonusXpUsedflags: 0,
+        elevatedState: 5,
+        elevatedTimestamp: Math.floor(Date.now() / 1000)
     };
     const AccountType = root.lookupType('CSOEconGameAccountClient');
     const accountBuffer = AccountType.encode(AccountType.fromObject(accountClient)).finish();
     cache.objects.push({
-        type_id: 7,
-        object_data: [accountBuffer]
+        typeId: 7,
+        objectData: [accountBuffer]
     });
 
-    // 4. Дефолтная экипировка
     const defaultEquips = [
-        { account_id: steamid, item_definition: 60, class_id: 0, slot_id: 0 },
-        { account_id: steamid, item_definition: 7, class_id: 0, slot_id: 1 },
-        { account_id: steamid, item_definition: 60, class_id: 1, slot_id: 0 },
-        { account_id: steamid, item_definition: 1, class_id: 1, slot_id: 1 },
-        { account_id: steamid, item_definition: 42, class_id: 0, slot_id: 2 },
-        { account_id: steamid, item_definition: 42, class_id: 1, slot_id: 2 }
+    // T side
+    { accountId: steamid, itemDefinition: 7,  classId: 0, slotId: 54 },
+    { accountId: steamid, itemDefinition: 1,  classId: 0, slotId: 55 },
+    { accountId: steamid, itemDefinition: 42, classId: 0, slotId: 59 },
+    // CT side
+    { accountId: steamid, itemDefinition: 60, classId: 1, slotId: 55 },
+    { accountId: steamid, itemDefinition: 1,  classId: 1, slotId: 54 },
+    { accountId: steamid, itemDefinition: 42, classId: 1, slotId: 59 }
     ];
+    
     const DefaultEquipType = root.lookupType('CSOEconDefaultEquippedDefinitionInstanceClient');
     const defaultBuffers = defaultEquips.map(eq =>
         DefaultEquipType.encode(DefaultEquipType.fromObject(eq)).finish()
     );
     cache.objects.push({
-        type_id: 43,
-        object_data: defaultBuffers
+        typeId: 43,
+        objectData: defaultBuffers
     });
 
     return cache;
@@ -571,11 +694,11 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
             searchTimeAvg: 81387,
             mainPostUrl: "",
             requiredAppidVersion: 13881,
-            pricesheetVersion: 1680057676,
+            pricesheetVersion: 136617352, //1680057676,
             twitchStreamsVersion: 2,
             activeTournamentEventid: 20,
             activeSurveyId: 0,
-            rtime32Cur: null, //Math.floor(Date.now() / 1000),
+            rtime32Cur: Math.floor(Date.now() / 1000),
             requiredAppidVersion2: 13881
         },
         penaltySeconds: null,
@@ -635,30 +758,11 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
         ]
     }
 
-    const csWelcome3 = {
-        valid: true,
-        accountName: steamid,
-        publicProfile: true,
-        publicInventory: true,
-        vacBanned: false,
-        cyberCafe: false,
-        schoolAccount: false,
-        freeTrialAccount: false,
-        subscribed: true,
-        lowViolence: false,
-        limited: false,
-        trusted: true,
-        package: 0,
-        accountLocked: false,
-        communityBanned: false,
-        eligibleForCommunityMarket: true
-    };
-
     const cacheSubscription = buildCacheSubscription(steamid, session, session.playerLevel || 2);
 
     const socacheCheck = {
         version: 0,
-        owner_soid: { type: 1, id: steamid }
+        ownerSoid: { type: 1, id: steamid }
     };
 
     const CsWelcomeType1 = root.lookupType('CMsgCStrike15Welcome');
@@ -666,9 +770,6 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
 
     const CsWelcomeType2 = root.lookupType('CMsgGCCStrike15_v2_MatchmakingGC2ClientHello');
     const gamedata2 = CsWelcomeType2.encode(csWelcome2).finish();
-
-    const CsWelcomeType3 = root.lookupType('CMsgAccountDetails');
-    const gamedata3 = CsWelcomeType3.encode(csWelcome3).finish();
 
     sendProto(socket, 4004, 'CMsgClientWelcome', {
         version: 0,
@@ -678,15 +779,19 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
         location: {
             latitude: 65.0133006,
             longitude: 25.4646212,
-            country: "FI"
+            country: "RU"
         },
         gameData2: gamedata2,
         rtime32GcWelcomeTimestamp: Math.floor(Date.now() / 1000),
-        currency: 2,
+        currency: 5,
         balance: 0,
         balanceUrl: "",
-        txnCountryCode: "FI",
+        txnCountryCode: "RU",
     }, steamid);
+
+//    sendProto(socket, 10036, 'CMsgGCToClientSteamDatagramTicket', {
+//        serializedTicket: Buffer.from([0x01, 0x02, 0x03])
+//    });
 
     sendProto(socket, 9110, 'CMsgGCCStrike15_v2_MatchmakingGC2ClientHello', {
         accountId: steamid,
@@ -698,13 +803,13 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
             serversAvailable: 1,
             ongoingMatches: 0,
             searchTimeAvg: 81387,
-            mainPostUrl: "",
+            mainPostUrl: "https://blog.counter-strike.net/",
             requiredAppidVersion: 13881,
-            pricesheetVersion: 1680057676,
+            pricesheetVersion: 136617352, //1680057676,
             twitchStreamsVersion: 2,
             activeTournamentEventid: 20,
             activeSurveyId: 0,
-            rtime32Cur: null, //Math.floor(Date.now() / 1000),
+            rtime32Cur: Math.floor(Date.now() / 1000),
             requiredAppidVersion2: 13881
         },
         penaltySeconds: null,
@@ -806,7 +911,7 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
         queueSize: 0,
         waitSeconds: 0,
         estimatedWaitSecondsRemaining: 0 
-    }, steamid); 
+    }, steamid);
 
 });
 
