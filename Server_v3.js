@@ -1,9 +1,12 @@
 const net = require('node:net');
 const protobuf = require('protobufjs');
 const fs = require('fs');
-const { buffer } = require('node:stream/consumers');
-const { setHeapSnapshotNearHeapLimit } = require('node:v8');
-const { send } = require('node:process');
+const {
+    buildFullCacheSubscription,
+    decodeFlexibleProto,
+    registerInventorySystem
+} = require('./inventory');
+
 
 // required files
 
@@ -114,11 +117,31 @@ const root = protobuf.loadSync([
     `${config.protoPath}/steammessages.proto`
 ]);
 
-const GC_VER = 'v0.3a'; //version of server
+// const's
+
+const ATTR = {
+    PAINT_KIT: 6,       // uint32
+    WEAR: 7,            // float
+    PATTERN_SEED: 8,    // float seed
+    STATTRAK_KILLS: 80, // uint32
+    KNIFE_ENTITY: 1,    // uint32 for knives
+    STATTRAK_TIER: 81,  // uint32 — tier StatTrak
+};
+const QUALITY = {
+    NORMAL: 0,
+    GENUINE: 1,
+    VINTAGE: 2,
+    STAR: 3,        // knifes, gloves
+    UNUSUAL: 4,     // skins
+    STRANGE: 9,     // StatTrak
+    SOUVENIR: 12,
+};
+const GC_VER = 'v0.4'; //version of server
 const DEVMODE = config.devmode; //debug mode
 const DATA_DIR = config.PlayerData; //self-explanatory
 const SERV_VER = config.serverVersion; //version that srcds requires
 const SERV_IP = config.serverIp; //ip for srcds, not used at that moment
+const STORE_ITEM_HASH = 136617352;
 
 if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -133,8 +156,27 @@ if (DEVMODE === true) {
 // id dictionary
 
 const IDict = {
+    21: 'CMsgSOSingleObject',
+    22: 'CMsgSOSingleObject',
+    23: 'CMsgSOSingleObject',
+    26: 'CMsgSOMultipleObjects',
     93: 'CMsgAccountDetails',
     94: 'CMsgAccountDetailsResponse',
+    1004: 'CMsgGCError',
+    1041: 'CMsgSortItems',
+    1059: 'CMsgAdjustItemEquippedState',
+    1077: 'CMsgSetItemPositions',
+    1086: 'CMsgApplySticker',
+    1087: 'CMsgItemAcknowledged',
+    1088: 'CMsgApplyStatTrakSwap',
+    1091: 'CMsgModifyItemAttribute',
+    2001: 'CMsgDevNewItemRequest',
+    2504: 'CMsgGCStorePurchaseFinalize',
+    2505: 'CMsgGCStorePurchaseFinalizeResponse',
+    2510: 'CMsgGCStorePurchaseInit',
+    2511: 'CMsgGCStorePurchaseInitResponse',
+    2529: 'CMsgAdjustItemEquippedStateMulti',
+    2531: 'CMsgAdjustEquipSlots',
     4004: 'CMsgClientWelcome',
     4005: 'CMsgGCServerWelcome',
     4006: 'CMsgClientHello',
@@ -161,6 +203,7 @@ const IDict = {
     10036: 'CMsgGCToClientSteamDatagramTicket'
 };
 
+
 function getMessageNameById(id) {
     return IDict[id] || null;
 }
@@ -169,27 +212,6 @@ const ReverseIDict = {};
 for (const id in IDict) {
     ReverseIDict[IDict[id]] = Number(id);
 }
-
-// const's
-
-const ATTR = {
-    PAINT_KIT: 6,       // uint32
-    WEAR: 7,            // float
-    PATTERN_SEED: 8,    // float seed
-    STATTRAK_KILLS: 80, // uint32
-    KNIFE_ENTITY: 1,    // uint32 for knives
-    STATTRAK_TIER: 81,  // uint32 — tier StatTrak
-};
-
-const QUALITY = {
-    NORMAL: 0,
-    GENUINE: 1,
-    VINTAGE: 2,
-    STAR: 3,        // knifes, gloves
-    UNUSUAL: 4,     // skins
-    STRANGE: 9,     // StatTrak
-    SOUVENIR: 12,
-};
 
 // functions 
 
@@ -230,7 +252,6 @@ function sendProto(socket, msgType, protoName, object, steamid = 0) {
 
 function getMSGdata(buffer) {
     try {
-        // Пакет от форвардера: steamid (8 байт) + msgType (4 байта) + Protobuf-данные
         if (buffer.length < 12) {
             log(`[ERROR] Buffer too small`);
             return null;
@@ -240,8 +261,6 @@ function getMSGdata(buffer) {
         const msgId = buffer.readUInt32LE(8);
         const cleanMsgId = msgId & 0x7FFFFFFF;
         const messageName = getMessageNameById(cleanMsgId);
-
-        // Protobuf-данные начинаются с 16-го байта
         const protoData = buffer.subarray(16);
         if (DEVMODE === true) {
             log(`[DEBUG] steamId: ${AccountId}, msgId: ${msgId}, cleanMsgId: ${cleanMsgId}, name: ${messageName}`);
@@ -251,11 +270,10 @@ function getMSGdata(buffer) {
             log(`[ERROR] Unknown message: ${buffer.toString('hex')}`);
             return null;
         }
-        const MessageType = root.lookupType(messageName);
-        const decoded = MessageType.decode(protoData);
+        const decoded = decodeFlexibleProto(root, messageName, protoData);
         return { name: messageName, steamid: AccountId, data: decoded };
     } catch (err) {
-        log(('[ERROR] getMSGdata: ' + err.message))
+        log(('[ERROR] getMSGdata: ' + err.message));
         return null;
     }
 }
@@ -264,8 +282,11 @@ function savePlayer(accountId) {
     const session = sessions.get(accountId);
     if (!session) return;
     const filePath = `${DATA_DIR}/${accountId}.json`;
-    fs.writeFileSync(filePath, JSON.stringify(session, null, 2));
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(session, null, 2));
+    fs.renameSync(tmpPath, filePath);
 }
+
 
 function loadPlayer(accountId) {
     const filePath = `${DATA_DIR}/${accountId}.json`;
@@ -309,32 +330,40 @@ function makeItem({
 }) {
     const attributes = [];
 
+    // paint kit: uint32 → value
     if (paintKit !== null) {
-        attributes.push({ defIndex: ATTR.PAINT_KIT, valueBytes: uint32Buffer(paintKit) });
+        attributes.push({ defIndex: ATTR.PAINT_KIT, value: paintKit });
     }
+    // wear: float → valueBytes
     if (wear !== null) {
         attributes.push({ defIndex: ATTR.WEAR, valueBytes: floatBuffer(wear) });
     }
+    // seed: float → valueBytes
     if (seed !== null) {
         attributes.push({ defIndex: ATTR.PATTERN_SEED, valueBytes: floatBuffer(seed) });
     }
+    // StatTrak: uint32 → value
     if (statTrak !== null) {
-        attributes.push({ defIndex: ATTR.STATTRAK_KILLS, valueBytes: uint32Buffer(statTrak) });
-        attributes.push({ defIndex: ATTR.STATTRAK_TIER, valueBytes: uint32Buffer(0) });
+        attributes.push({ defIndex: ATTR.STATTRAK_KILLS, value: statTrak });
+        attributes.push({ defIndex: ATTR.STATTRAK_TIER, value: 0 });
     }
 
     return {
         id: String(id),
-        accountId: accountId,
-        defIndex: defIndex,
-        quality: quality,
-        rarity: rarity,
-        inventory: inventory,
-        origin: origin,
+        accountId,
+        defIndex,
+        quality,
+        rarity,
+        inventory,
+        origin,
+        quantity: 1,
+        level: 1,
         flags: 0,
-        equippedState: equippedState,
+        inUse: equippedState.length > 0,
+        style: 0,
+        originalId: "0",
+        equippedState,
         attribute: attributes
-        // УБРАНО: quantity, level, inUse, style, originalId
     };
 }
 
@@ -511,7 +540,7 @@ function buildCacheSubscription(steamid, session, level = 1) {
     const SteamID64 = getSteamID64(steamid)
 
     const cache = {
-        version: 1,
+        version: 7523377975160828514,
         ownerSoid: { type: 1, id: SteamID64 },
         objects: []
     };
@@ -541,7 +570,7 @@ function buildCacheSubscription(steamid, session, level = 1) {
                 inUse: item.inUse || false,
                 style: item.style || 0,
                 originalId: String(item.originalId || 0),
-                equippedState: item.equippedState || [],
+                //equippedState: item.equippedState || [],
                 rarity: item.rarity !== undefined ? item.rarity : 0
             };
             const buffer = EconItemType.encode(EconItemType.fromObject(econItem)).finish();
@@ -582,9 +611,9 @@ function buildCacheSubscription(steamid, session, level = 1) {
 
     const defaultEquips = [
     // T side
-    { accountId: steamid, itemDefinition: 7,  classId: 0, slotId: 54 },
-    { accountId: steamid, itemDefinition: 1,  classId: 0, slotId: 55 },
-    { accountId: steamid, itemDefinition: 42, classId: 0, slotId: 59 },
+    { accountId: steamid, itemDefinition: 7,  classId: 2, slotId: 54 },
+    { accountId: steamid, itemDefinition: 1,  classId: 2, slotId: 55 },
+    { accountId: steamid, itemDefinition: 42, classId: 2, slotId: 59 },
     // CT side
     { accountId: steamid, itemDefinition: 60, classId: 1, slotId: 55 },
     { accountId: steamid, itemDefinition: 1,  classId: 1, slotId: 54 },
@@ -635,9 +664,23 @@ const events = new EventBus();
 
 const sessions = new Map();
 
+registerInventorySystem({
+    root,
+    events,
+    sendProto,
+    sessions,
+    loadPlayer,
+    savePlayer,
+    getSteamID64,
+    log
+});
+
+
 events.on('CMsgClientHello', (data, socket, steamid) => {
 
     log(`[Notification] ClientHello from ${steamid}`)
+
+    const SteamID64 = getSteamID64(steamid)
 
     let session = loadPlayer(steamid);
     if (!session) {
@@ -673,7 +716,7 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
     const cmdleader = session.cmd.leader || 1;
 
     const csWelcome1 = {
-        storeItemHash: 136617352,
+        storeItemHash: STORE_ITEM_HASH,
         timeplayedconsecutively: 0,
         timeFirstPlayed: 1329845773,
         lastTimePlayed: 1680260376,
@@ -694,7 +737,7 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
             searchTimeAvg: 81387,
             mainPostUrl: "",
             requiredAppidVersion: 13881,
-            pricesheetVersion: 136617352, //1680057676,
+            pricesheetVersion: STORE_ITEM_HASH, //1680057676,
             twitchStreamsVersion: 2,
             activeTournamentEventid: 20,
             activeSurveyId: 0,
@@ -758,11 +801,12 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
         ]
     }
 
-    const cacheSubscription = buildCacheSubscription(steamid, session, session.playerLevel || 2);
+    const cacheSubscription = buildFullCacheSubscription(root, steamid, session, getSteamID64, session.playerLevel || 2);
+
 
     const socacheCheck = {
-        version: 0,
-        ownerSoid: { type: 1, id: steamid }
+        version: 7523377975160828514,
+        ownerSoid: { type: 1, id: SteamID64 }
     };
 
     const CsWelcomeType1 = root.lookupType('CMsgCStrike15Welcome');
@@ -775,7 +819,7 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
         version: 0,
         gameData: gamedata1,
         outofdateSubscribedCaches: [cacheSubscription],
-//        uptodateSubscribedCaches: [socacheCheck],
+        //uptodateSubscribedCaches: [socacheCheck],
         location: {
             latitude: 65.0133006,
             longitude: 25.4646212,
@@ -805,7 +849,7 @@ events.on('CMsgClientHello', (data, socket, steamid) => {
             searchTimeAvg: 81387,
             mainPostUrl: "https://blog.counter-strike.net/",
             requiredAppidVersion: 13881,
-            pricesheetVersion: 136617352, //1680057676,
+            pricesheetVersion: STORE_ITEM_HASH, //1680057676,
             twitchStreamsVersion: 2,
             activeTournamentEventid: 20,
             activeSurveyId: 0,
@@ -926,6 +970,24 @@ events.on('CMsgStoreGetUserData', (data, socket, steamid) => {
         priceSheet: priceSheetBinary
     }, steamid)
 })
+
+events.on('CMsgGCStorePurchaseFinalize', (data, socket, steamid) => {
+    log(`[PURCHASE] Finalize from ${steamid}, txn=${data.txnId || data.txn_id || '?'}`);
+    sendProto(socket, 2505, 'CMsgGCStorePurchaseFinalizeResponse', {
+        result: 1,
+        itemIds: []
+    }, steamid);
+});
+
+events.on('CMsgGCStorePurchaseInit', (data, socket, steamid) => {
+    const txnId = Math.floor(Math.random() * 1000000) + 1;
+    log(`[PURCHASE] Init from ${steamid} → txnId=${txnId}`);
+    sendProto(socket, 2511, 'CMsgGCStorePurchaseInitResponse', {
+        result: 1,
+        txnId: txnId,
+        url: ''
+    }, steamid);
+});
 
 events.on('CMsgGCCStrike15_v2_MatchmakingStart', (data, socket, steamid) => {
 
@@ -1099,15 +1161,10 @@ events.on('CMsgGCCStrike15_v2_Party_Register', (data, socket, steamid) => {
 
 events.on('CMsgGCCStrike15_v2_ClientRequestJoinServerData', (data, socket, steamid) => {
     
-    const AccountId = steamid ? Number(BigInt(steamid) & 0xFFFFFFFFn) : 0;
-    if (!AccountId) {
-        log(`[HANDLER] ClientRequestJoinServerData from unknown id`);
-        return;
-    } else {
-            log(`[HANDLER] ClientRequestJoinServerData from ${AccountId}`);
-    };
 
-    let session = loadPlayer(AccountId);
+    log(`[HANDLER] ClientRequestJoinServerData from ${steamid}`);
+
+    let session = loadPlayer(steamid);
 
     const competitiverank = session.rankings.competitive.rank || 1;
     const wingmanrank = session.rankings.wingman.rank || 1;
@@ -1119,69 +1176,51 @@ events.on('CMsgGCCStrike15_v2_ClientRequestJoinServerData', (data, socket, steam
     const cmdleader = session.cmd.leader || 1;
 
     const readableIp = uint32ToIp(data.serverIp)
+    const fakeReservationId = BigInt(Math.floor(Math.random() * 2000000000));
 
-    sendProto(socket, 9164, 'CMsgGCCStrike15_v2_ClientRequestJoinServerData', {
-        version: data.version,
-        accountId: data.accountId,
+    sendProto(socket, 9107, 'CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve', {
         serverid: data.serverid,
-        serverIp: data.serverIp,
-        serverPort: data.serverPort,
-        res: {
-            serverid: data.serverid,
-            directUdpIp: data.serverIp,
-            directUdpPort: data.serverPort,
-            reservationid: Math.floor(Math.random() * 1000000),
-            reservation: {
-                accountIds: [AccountId],
-                gameType: 2,
-                matchId: 87239,
-                serverVersion: SERV_VER,
-                rankings: [
-                    {
-                        accountId: AccountId,
-                        rankId: competitiverank,
-                        wins: session.rankings.competitive.wins || 0,
-                        rankTypeId: 6,
-                        rankWindowStats: 0,
-                        rankIfWin: Math.min(competitiverank + 1, 18),
-                        rankIfLose: Math.max(competitiverank - 1, 1),
-                        rankIfTie: competitiverank
-                    },
-                    {
-                        accountId: AccountId,
-                        rankId: wingmanrank,
-                        wins: session.rankings.wingman.wins || 0,
-                        rankTypeId: 7,
-                        rankWindowStats: 0,
-                        rankIfWin: Math.min(wingmanrank + 1, 18),
-                        rankIfLose: Math.max(wingmanrank - 1, 1),
-                        rankIfTie: wingmanrank
-                    },
-                    {
-                        accountId: AccountId,
-                        rankId: dzrank,
-                        wins: session.rankings.dangerzone.wins || 0,
-                        rankTypeId: 10,
-                        rankWindowStats: 0,
-                        rankIfWin: Math.min(dzrank + 1, 18),
-                        rankIfLose: Math.max(dzrank - 1, 1),
-                        rankIfTie: dzrank
-                    }
-                ],
-                encryptionKey: Math.floor(Math.random() * 1000000),
-                encryptionKeyPub: Math.floor(Math.random() * 1000000),
-                whitelist: [],
-                preMatchData: {
-                    teamStats: [],
-                    draft: [],
-                    stats: [],
-                    wins: 0
+        directUdpIp: data.serverIp,
+        directUdpPort: data.serverPort,
+        reservationid: fakeReservationId,
+        reservation: {
+            accountIds: [steamid],
+            gameType: 2, // Classic Competitive
+            matchId: 87239,
+            serverVersion: SERV_VER,
+            rankings: [
+                {
+                    accountId: steamid,
+                    rankId: competitiverank,
+                    wins: session.rankings.competitive.wins || 0,
+                    rankTypeId: 6
+                },
+                {
+                    accountId: steamid,
+                    rankId: wingmanrank,
+                    wins: session.rankings.wingman.wins || 0,
+                    rankTypeId: 7
+                },
+                {
+                    accountId: steamid,
+                    rankId: dzrank,
+                    wins: session.rankings.dangerzone.wins || 0,
+                    rankTypeId: 10
                 }
-            },
-            map: "de_lake",
-            serverAddress: `${readableIp}:${data.serverPort}`
-        }
-    }, steamid);
+            ],
+            encryptionKey: Math.floor(Math.random() * 1000000),
+            encryptionKeyPub: Math.floor(Math.random() * 1000000),
+            whitelist: [],
+            preMatchData: {
+                teamStats: [],
+                draft: [],
+                stats: [],
+                wins: 0
+            }
+        },
+        map: "de_lake",
+        serverAddress: `${readableIp}:${data.serverPort}`
+    }, steamid)
 })
 
 // server body
